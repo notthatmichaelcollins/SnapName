@@ -7,4 +7,4 @@ All of this was coded in Claude. It did the coding while I obviously told it wha
 
 If you find any problems with it, or want to request any features, I'll try to add them. Just shoot me an e-mail at michael@notthatmichaelcollins.ie
 
-The download for the built APK can be found on my Proton Drive at https://drive.proton.me/urls/H00PP54CAM#PNmoxdlVtna3
+The download for the built APK can be found on my Proton Drive at https://drive.proton.me/urls/991JKXWJFW#p9yRsAAzNrXa
