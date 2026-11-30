@@ -5,12 +5,17 @@ import android.annotation.SuppressLint
 import android.content.ContentValues
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.ColorFilter
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.ImageDecoder
 import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
+import android.media.ExifInterface
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -49,6 +54,7 @@ import com.google.mlkit.vision.label.defaults.ImageLabelerOptions
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Executors
 
 class MainActivity : ComponentActivity() {
 
@@ -71,6 +77,56 @@ class MainActivity : ComponentActivity() {
     private lateinit var modeStrip: LinearLayout
     private var captureRotation = Surface.ROTATION_0
     private var saving = false
+
+    // A colour filter. The tag is added to the filtered copy's filename.
+    private class PhotoFilter(val name: String, val tag: String, val matrix: ColorMatrix?)
+
+    private val noFilter = PhotoFilter("None", "", null)
+
+    // Each row is red, green, blue, alpha: four multipliers and then an offset
+    private fun colours(
+        red: FloatArray, green: FloatArray, blue: FloatArray
+    ) = ColorMatrix(red + green + blue + floatArrayOf(0f, 0f, 0f, 1f, 0f))
+
+    private fun tint(r: Float, g: Float, b: Float) = colours(
+        floatArrayOf(r, 0f, 0f, 0f, 0f),
+        floatArrayOf(0f, g, 0f, 0f, 0f),
+        floatArrayOf(0f, 0f, b, 0f, 0f))
+
+    private fun saturation(amount: Float) = ColorMatrix().apply { setSaturation(amount) }
+
+    private val filters by lazy {
+        listOf(
+            noFilter,
+            PhotoFilter("B&W", "bw", saturation(0f)),
+            PhotoFilter("Sepia", "sepia", colours(
+                floatArrayOf(0.393f, 0.769f, 0.189f, 0f, 0f),
+                floatArrayOf(0.349f, 0.686f, 0.168f, 0f, 0f),
+                floatArrayOf(0.272f, 0.534f, 0.131f, 0f, 0f))),
+            PhotoFilter("Warm", "warm", tint(1.12f, 1.02f, 0.86f)),
+            PhotoFilter("Cool", "cool", tint(0.88f, 1.0f, 1.14f)),
+            PhotoFilter("Vivid", "vivid", saturation(1.45f)),
+            // Less colour and contrast, with lifted shadows
+            PhotoFilter("Faded", "faded", saturation(0.7f).apply {
+                postConcat(colours(
+                    floatArrayOf(0.82f, 0f, 0f, 0f, 34f),
+                    floatArrayOf(0f, 0.82f, 0f, 0f, 30f),
+                    floatArrayOf(0f, 0f, 0.82f, 0f, 30f)))
+            })
+        )
+    }
+    private var selectedFilter: PhotoFilter? = null
+    private var showingFilters = false
+    private var filterTabs = emptyList<TextView>()
+    private lateinit var filterStrip: LinearLayout
+    private lateinit var filterButton: TextView
+    private val imageThread = Executors.newSingleThreadExecutor()
+
+    // Filters only apply in Photo mode
+    private fun activeFilter(): PhotoFilter =
+        if (selectedMode == standardMode) selectedFilter ?: noFilter else noFilter
+
+    private fun controls() = sizeTabs + modeTabs + filterTabs + filterButton
     private lateinit var status: TextView
     private lateinit var shutter: ImageButton
     private lateinit var sizeTabs: List<TextView>
@@ -107,7 +163,10 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         // Keep the layout fixed to the phone; labels are rotated separately
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-        preview = PreviewView(this)
+        preview = PreviewView(this).apply {
+            // Needed so that colour filters can be shown on the live preview
+            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+        }
         status = TextView(this).apply {
             setTextColor(-1)
             setBackgroundColor(0x99000000.toInt())
@@ -125,6 +184,18 @@ class MainActivity : ComponentActivity() {
             ?.takeIf { it in ratios } ?: "4:3"
         val tabStrip = createSizeTabs()
         modeStrip = createStrip().apply { visibility = View.GONE }
+        filterStrip = createFilterTabs()
+        filterButton = TextView(this).apply {
+            text = "Filters"
+            textSize = 14f
+            gravity = Gravity.CENTER
+            setTextColor(-1)
+            setBackgroundColor(0x99000000.toInt())
+            setOnClickListener {
+                showingFilters = !showingFilters
+                updateFilterViews()
+            }
+        }
         root = FrameLayout(this).apply {
             fitsSystemWindows = true
             setBackgroundColor(0xFF000000.toInt())
@@ -139,6 +210,16 @@ class MainActivity : ComponentActivity() {
             addView(modeStrip, FrameLayout.LayoutParams(-2, -2,
                 Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
                     bottomMargin = 64 + dp(156)
+                })
+            // The filter row shares the mode row's space; only one shows at a time
+            addView(filterStrip, FrameLayout.LayoutParams(-2, -2,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
+                    bottomMargin = 64 + dp(156)
+                })
+            addView(filterButton, FrameLayout.LayoutParams(dp(68), dp(68),
+                Gravity.BOTTOM or Gravity.START).apply {
+                    leftMargin = dp(16)
+                    bottomMargin = 64 + dp(6)
                 })
         }
         // Resize the preview once the screen size is known, and if it changes
@@ -157,6 +238,7 @@ class MainActivity : ComponentActivity() {
         }
         setUpZoomAndFocus()
         setContentView(root)
+        updateFilterViews()
 
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
             == PackageManager.PERMISSION_GRANTED) startCamera()
@@ -164,6 +246,54 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun dp(value: Int) = (value * resources.displayMetrics.density).toInt()
+
+    private fun createFilterTabs(): LinearLayout {
+        val strip = createStrip()
+        // Narrow the tabs if needed so all of them fit across the screen
+        val screenDp = (resources.displayMetrics.widthPixels /
+            resources.displayMetrics.density).toInt()
+        val width = minOf(60, screenDp / filters.size)
+        filterTabs = filters.map { filter ->
+            addTab(strip, filter.name, width, { selectFilter(filter) }, { stepFilter(it) })
+        }
+        highlight(filterTabs, noFilter.name)
+        return strip
+    }
+
+    private fun stepFilter(step: Int) {
+        val index = (filters.indexOf(selectedFilter ?: noFilter) + step)
+            .coerceIn(0, filters.lastIndex)
+        selectFilter(filters[index])
+    }
+
+    private fun selectFilter(filter: PhotoFilter) {
+        if (saving) return
+        selectedFilter = filter
+        highlight(filterTabs, filter.name)
+        updateFilterViews()
+    }
+
+    private fun updateFilterViews() {
+        val allowed = selectedMode == standardMode
+        if (!allowed) showingFilters = false
+        filterButton.visibility = if (allowed) View.VISIBLE else View.GONE
+        filterStrip.visibility = if (showingFilters) View.VISIBLE else View.GONE
+        modeStrip.visibility =
+            if (!showingFilters && modes.size > 1) View.VISIBLE else View.GONE
+
+        val filter = activeFilter()
+        // Yellow button shows that a filter is on, even with the row closed
+        filterButton.setTextColor(if (filter == noFilter) -1 else 0xFFFFD54F.toInt())
+        val matrix = filter.matrix
+        if (matrix == null) preview.setLayerType(View.LAYER_TYPE_NONE, null)
+        else preview.setLayerType(View.LAYER_TYPE_HARDWARE,
+            Paint().apply { colorFilter = ColorMatrixColorFilter(matrix) })
+    }
+
+    override fun onDestroy() {
+        imageThread.shutdown() // Lets any filtered copy finish saving
+        super.onDestroy()
+    }
 
     private fun createStrip() = LinearLayout(this).apply {
         orientation = LinearLayout.HORIZONTAL
@@ -270,7 +400,7 @@ class MainActivity : ComponentActivity() {
                 }
                 if (angle == labelAngle) return
                 labelAngle = angle
-                (sizeTabs + modeTabs).forEach {
+                controls().forEach {
                     it.animate().rotation(angle.toFloat()).setDuration(200).start()
                 }
                 placeStatus()
@@ -373,8 +503,7 @@ class MainActivity : ComponentActivity() {
                 rotation = labelAngle.toFloat()
             }
         }
-        // No need for a row if there's nothing to choose between
-        modeStrip.visibility = if (modes.size > 1) View.VISIBLE else View.GONE
+        updateFilterViews()
         highlight(modeTabs, selectedMode.name)
     }
 
@@ -393,6 +522,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun bindCamera() {
+        updateFilterViews()
         val provider = cameraProvider ?: return
         // Null until the preview is on screen; its layout listener will call us again
         val viewPort = preview.viewPort ?: return
@@ -488,7 +618,8 @@ class MainActivity : ComponentActivity() {
         val capture = imageCapture ?: return
         saving = true
         shutter.isEnabled = false
-        (sizeTabs + modeTabs).forEach { it.isEnabled = false }
+        controls().forEach { it.isEnabled = false }
+        val filter = activeFilter() // Fixed at the moment the shutter is pressed
         status.text = "Saving…"
         val stamp = SimpleDateFormat("yyMMdd_HHmm", Locale.US).format(Date())
 
@@ -505,29 +636,34 @@ class MainActivity : ComponentActivity() {
         capture.takePicture(options, ContextCompat.getMainExecutor(this),
             object : ImageCapture.OnImageSavedCallback {
                 override fun onImageSaved(result: ImageCapture.OutputFileResults) {
-                    saving = false
-                    shutter.isEnabled = true
-                    (sizeTabs + modeTabs).forEach { it.isEnabled = true }
                     val uri = result.savedUri
+                    // With a filter on, wait for the copy before allowing another photo
+                    if (uri == null || filter == noFilter) finishSaving()
                     if (uri == null) status.text = "Saved as photo_$stamp.jpg"
-                    else describeAndRename(uri, stamp)
+                    else describeAndRename(uri, stamp, filter)
                 }
 
                 override fun onError(e: ImageCaptureException) {
-                    saving = false
-                    shutter.isEnabled = true
-                    (sizeTabs + modeTabs).forEach { it.isEnabled = true }
+                    finishSaving()
                     status.text = "Capture failed: ${e.message}"
                 }
             })
     }
 
-    private fun describeAndRename(uri: Uri, stamp: String) {
+    private fun finishSaving() {
+        saving = false
+        shutter.isEnabled = imageCapture != null
+        controls().forEach { it.isEnabled = true }
+    }
+
+    // The subject is identified from the original, before any filter is applied
+    private fun describeAndRename(uri: Uri, stamp: String, filter: PhotoFilter) {
         status.text = "Describing…"
         val image = try {
             InputImage.fromFilePath(this, uri)
         } catch (e: Exception) {
             status.text = "Saved as photo_$stamp.jpg (couldn't read it)"
+            saveFilteredCopy(uri, filter)
             return
         }
         labeler.process(image)
@@ -537,9 +673,11 @@ class MainActivity : ComponentActivity() {
                     .joinToString("-") { slug(it.text) }
                     .ifEmpty { "unknown" }
                 rename(uri, "${description}_$stamp", stamp)
+                saveFilteredCopy(uri, filter)
             }
             .addOnFailureListener {
                 status.text = "Saved as photo_$stamp.jpg (labelling failed)"
+                saveFilteredCopy(uri, filter)
             }
     }
 
@@ -566,6 +704,90 @@ class MainActivity : ComponentActivity() {
             }
         }
         status.text = "Saved as ${savedName(uri) ?: "photo_$stamp.jpg"} (rename failed)"
+    }
+
+    // Saves a second, filtered photo next to the original, which is never changed
+    private fun saveFilteredCopy(original: Uri, filter: PhotoFilter) {
+        val matrix = filter.matrix ?: return
+        val base = savedName(original)?.removeSuffix(".jpg") ?: "photo"
+        val name = "${base}_${filter.tag}.jpg"
+        val originalMessage = status.text
+        status.text = "Applying ${filter.name}…"
+        imageThread.execute {
+            val saved = try {
+                writeFiltered(original, name, matrix)
+            } catch (e: Exception) {
+                null
+            } catch (e: OutOfMemoryError) {
+                null
+            }
+            runOnUiThread {
+                status.text = if (saved != null) "Saved original and $saved"
+                else "$originalMessage. Filtered copy failed"
+                finishSaving()
+            }
+        }
+    }
+
+    // Runs in the background. Returns the saved filename.
+    private fun writeFiltered(original: Uri, name: String, matrix: ColorMatrix): String {
+        // ImageDecoder turns the picture the right way up as it loads it
+        val source = ImageDecoder.createSource(contentResolver, original)
+        val input = ImageDecoder.decodeBitmap(source) { decoder, _, _ ->
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+        }
+        val output = Bitmap.createBitmap(input.width, input.height, Bitmap.Config.ARGB_8888)
+        input.colorSpace?.let { output.setColorSpace(it) }
+        Canvas(output).drawBitmap(input, 0f, 0f,
+            Paint().apply { colorFilter = ColorMatrixColorFilter(matrix) })
+        input.recycle()
+
+        // Hidden from other apps (pending) until it has been fully written
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, name)
+            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+            put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/SnapName")
+            put(MediaStore.Images.Media.IS_PENDING, 1)
+        }
+        val copy = contentResolver.insert(
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values
+        ) ?: error("Couldn't create the file")
+        try {
+            contentResolver.openOutputStream(copy)!!.use {
+                check(output.compress(Bitmap.CompressFormat.JPEG, 97, it))
+            }
+            output.recycle()
+            copyPhotoDetails(original, copy)
+            val done = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
+            contentResolver.update(copy, done, null, null)
+        } catch (e: Throwable) {
+            contentResolver.delete(copy, null, null)
+            throw e
+        }
+        return savedName(copy) ?: name
+    }
+
+    // Keeps the date and camera settings. Rotation isn't copied: it's already applied.
+    private fun copyPhotoDetails(from: Uri, to: Uri) {
+        try {
+            val tags = listOf(
+                ExifInterface.TAG_DATETIME, ExifInterface.TAG_DATETIME_ORIGINAL,
+                ExifInterface.TAG_OFFSET_TIME_ORIGINAL, ExifInterface.TAG_MAKE,
+                ExifInterface.TAG_MODEL, ExifInterface.TAG_F_NUMBER,
+                ExifInterface.TAG_EXPOSURE_TIME, ExifInterface.TAG_FOCAL_LENGTH)
+            contentResolver.openFileDescriptor(from, "r")!!.use { source ->
+                contentResolver.openFileDescriptor(to, "rw")!!.use { target ->
+                    val old = ExifInterface(source.fileDescriptor)
+                    val new = ExifInterface(target.fileDescriptor)
+                    tags.forEach { tag ->
+                        old.getAttribute(tag)?.let { new.setAttribute(tag, it) }
+                    }
+                    new.saveAttributes()
+                }
+            }
+        } catch (e: Exception) {
+            // The picture is still fine without these details
+        }
     }
 
     private fun savedName(uri: Uri): String? =
