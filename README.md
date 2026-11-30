@@ -1,4 +1,4 @@
-This is a camera app designed to name the file after what is the subject of the photo. For example, if you take a picture of a bird, the file name will be something like "bird-20261130.jpg".
+This is a camera app designed to name a taken photo after what the subject is. For example, if you take a picture of a bird, the file name will be something like "bird-20261130.jpg".
 The idea is that it makes photos easier to find in a list of photos that don't have thumbnails or previews.
 
 There are some filters, and there may be a few camera modes available, depending on what your device makes available to the cameraX library. Depending on your phone, features may not be available compared to other phones. For example, my Nothing Phone (3a) Pro, only shows Normal and Night Mode.
